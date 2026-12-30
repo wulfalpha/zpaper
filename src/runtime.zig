@@ -10,6 +10,10 @@ pub const Runtime = struct {
     pub fn env(self: Runtime, name: []const u8) ?[]const u8 {
         return self.environ.getPosix(name);
     }
+    pub fn nonEmptyEnv(self: Runtime, name: []const u8) ?[]const u8 {
+        const value = self.environ.getPosix(name) orelse return null;
+        return if (value.len > 0) value else null;
+    }
     pub fn sleep(self: Runtime, milliseconds: i64) !void {
         try self.io.sleep(.fromMilliseconds(milliseconds), .awake);
     }

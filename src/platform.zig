@@ -156,6 +156,23 @@ fn spawnResult(code: c_int) !void {
         else => error.SpawnFailed,
     };
 }
+pub fn closeFd(fd: c_int) void {
+    if (fd >= 0) _ = c.close(fd);
+}
+pub fn wakePipe() ![2]c_int {
+    var fds: [2]c_int = undefined;
+    if (c.pipe2(&fds, c.O_NONBLOCK | c.O_CLOEXEC) != 0) return error.PipeFailed;
+    return fds;
+}
+pub fn wake(fd: c_int) void {
+    if (fd < 0) return;
+    const byte = [_]u8{1};
+    _ = c.write(fd, &byte, 1);
+}
+pub fn drain(fd: c_int) void {
+    var buf: [64]u8 = undefined;
+    while (c.read(fd, &buf, buf.len) > 0) {}
+}
 fn closeRaw(fd: c_int) void {
     _ = c.close(fd);
 }

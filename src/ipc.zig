@@ -7,7 +7,7 @@ pub const Paths = struct { state: []const u8, socket: []const u8, lock: []const 
 pub fn paths(rt: Runtime, a: u.A, state_dir: []const u8) !Paths {
     try std.Io.Dir.cwd().createDirPath(rt.io, state_dir);
     const hash = std.hash.Wyhash.hash(0, state_dir);
-    const runtime = if (rt.env("XDG_RUNTIME_DIR")) |dir|
+    const runtime = if (rt.nonEmptyEnv("XDG_RUNTIME_DIR")) |dir|
         try std.fmt.allocPrint(a, "{s}/zpaper-{x}", .{ dir, hash })
     else
         try std.fmt.allocPrint(a, "/tmp/zpaper-{d}-{x}", .{ std.os.linux.getuid(), hash });

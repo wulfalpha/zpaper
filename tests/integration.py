@@ -1756,6 +1756,114 @@ time.sleep(30)
         self.assertEqual(updated['collection_progress'], old['collection_progress'])
         self.assertEqual(updated['current'], old['current'])
 
+    def test_restart_waits_for_new_daemon_during_slow_render(self):
+        installed = self.root / 'zpaper-installed'
+        shutil.copy(BINARY, installed)
+        self.config(extra='hotplug = false\n')
+        self.cfg.write_text(self.cfg.read_text().replace('timeout = 1s', 'timeout = 30s'))
+        self.cmd('set', self.pics[2], self.pics[3])
+        self.start(binary=installed)
+        self.cmd('history')
+        pid = self.proc.pid
+        shutil.copy(BINARY, self.root / 'zpaper-new')
+        os.replace(self.root / 'zpaper-new', installed)
+        self.assertTrue(os.readlink(f'/proc/{pid}/exe').endswith('(deleted)'))
+        (self.root / 'slow').touch()
+        pending = subprocess.Popen([str(installed), 'set', self.pics[0], '--output', 'DP-1'],
+                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(self.wait_for((self.root / 'slow-started').exists))
+            (self.root / 'slow').unlink()
+            result = self.cmd('restart').stdout
+            self.assertIn('daemon restarting', result)
+            self.assertRegex(result, r'daemon restarted \(zpaper \d+\.\d+\.\d+\)')
+            self.assertEqual(os.readlink(f'/proc/{pid}/exe'), str(installed))
+            pending.communicate(timeout=3)
+        finally:
+            if pending.poll() is None:
+                pending.kill()
+            pending.communicate()
+
+    def test_stop_drains_queued_requests_cleanly(self):
+        self.responsive_daemon()
+        (self.root / 'slow').touch()
+        first = subprocess.Popen([str(BINARY), 'set', self.pics[1], '--output', 'DP-1'],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        queued = None
+        try:
+            self.assertTrue(self.wait_for((self.root / 'slow-started').exists))
+            queued = subprocess.Popen([str(BINARY), 'hold'], env=self.env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(.15)
+            self.cmd('stop')
+            _, queued_err = queued.communicate(timeout=3)
+            self.assertNotEqual(queued.returncode, 0)
+            self.assertIn('daemon is stopping', queued_err)
+            first.communicate(timeout=3)
+        finally:
+            for proc in (first, queued):
+                if proc:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.communicate()
+
+    def test_resume_output_resets_assigned_collection_timer(self):
+        work = self.root / 'work'
+        work.mkdir()
+        w1 = work / 'w1.png'
+        w1.write_bytes(b'w1')
+        self.config(interval='1h', extra=f'[collection.work]\ndir = "{work}"\ninterval = 2h\n[output.HDMI-A-1]\ncollection = work\n')
+        self.cmd('set', self.pics[0])
+        self.cmd('hold', '--output', 'HDMI-A-1')
+        path = self.root / 'state' / 'zpaper' / 'state.json'
+        saved = self.state()
+        old_next_due = int(time.time()) + 500
+        saved['next_due'] = old_next_due
+        saved['collection_due'] = [{'name': 'work', 'due': int(time.time()) - 60}]
+        path.write_text(json.dumps(saved))
+        self.cmd('resume', '--output', 'HDMI-A-1')
+        updated = self.state()
+        self.assertEqual(updated['next_due'], old_next_due)
+        work_due = next(e['due'] for e in updated['collection_due'] if e['name'] == 'work')
+        self.assertGreater(work_due, int(time.time()) + 3600)
+        self.cmd('resume', '--output', 'DP-1,DP-1', ok=False)
+
+    def test_empty_wayland_display_and_path_directory_entry(self):
+        self.config(backend='auto')
+        # A directory named 'awww' earlier in PATH must not look executable.
+        fake_dir_bin = self.root / 'dirbin'
+        (fake_dir_bin / 'awww').mkdir(parents=True)
+        saved_env = dict(self.env)
+        try:
+            self.env['WAYLAND_DISPLAY'] = ''
+            status = json.loads(self.cmd('status', '--json').stdout)
+            self.assertEqual(status['backend'], 'feh')
+            self.env['WAYLAND_DISPLAY'] = 'fake'
+            self.env['PATH'] = f"{fake_dir_bin}:{self.bin}:{os.environ['PATH']}"
+            # Hide real fake awww so only the directory 'awww' exists in PATH.
+            (self.bin / 'awww').unlink()
+            status = json.loads(self.cmd('status', '--json').stdout)
+            self.assertEqual(status['backend'], 'swww')
+        finally:
+            self.env = saved_env
+
+    def test_recursive_collection_follows_symlinked_dir_and_skips_unreadable(self):
+        extra = self.root / 'extra_walls'
+        extra.mkdir()
+        linked_img = extra / 'linked.png'
+        linked_img.write_bytes(b'linked')
+        os.symlink(extra, self.images / 'sub_link')
+        locked = self.images / 'locked_sub'
+        locked.mkdir()
+        (locked / 'secret.png').write_bytes(b'secret')
+        locked.chmod(0o000)
+        try:
+            self.config(extra='recursive = true\n')
+            listed = json.loads(self.cmd('list', '--json').stdout)
+            self.assertTrue(any(p.endswith('/sub_link/linked.png') for p in listed), listed)
+        finally:
+            locked.chmod(0o755)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

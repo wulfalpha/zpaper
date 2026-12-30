@@ -89,12 +89,12 @@ fn validOutputName(name: []const u8) bool {
     return true;
 }
 pub fn getConfigPath(rt: Runtime, a: u.A) ![]const u8 {
-    if (rt.env("XDG_CONFIG_HOME")) |p| return std.fs.path.join(a, &.{ p, "zpaper/zpaperc" });
-    return std.fs.path.join(a, &.{ rt.env("HOME") orelse return error.NoHomeDir, ".config/zpaper/zpaperc" });
+    if (rt.nonEmptyEnv("XDG_CONFIG_HOME")) |p| return std.fs.path.join(a, &.{ p, "zpaper/zpaperc" });
+    return std.fs.path.join(a, &.{ rt.nonEmptyEnv("HOME") orelse return error.NoHomeDir, ".config/zpaper/zpaperc" });
 }
 pub fn getDataDir(rt: Runtime, a: u.A) ![]const u8 {
-    if (rt.env("XDG_STATE_HOME")) |p| return std.fs.path.join(a, &.{ p, "zpaper" });
-    return std.fs.path.join(a, &.{ rt.env("HOME") orelse return error.NoHomeDir, ".local/state/zpaper" });
+    if (rt.nonEmptyEnv("XDG_STATE_HOME")) |p| return std.fs.path.join(a, &.{ p, "zpaper" });
+    return std.fs.path.join(a, &.{ rt.nonEmptyEnv("HOME") orelse return error.NoHomeDir, ".local/state/zpaper" });
 }
 fn boolean(value: []const u8) !bool {
     if (u.eql(value, "true")) return true;

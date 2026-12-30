@@ -12,7 +12,7 @@ pub const Backend = struct {
     pub fn init(rt: Runtime, a: u.A, cfg: config.Config) Backend {
         var kind = cfg.backend;
         if (kind == .auto) {
-            kind = if (rt.env("WAYLAND_DISPLAY") != null) (if (available(rt, a, "awww")) .awww else .swww) else .feh;
+            kind = if (rt.nonEmptyEnv("WAYLAND_DISPLAY") != null) (if (available(rt, a, "awww")) .awww else .swww) else .feh;
         }
         return .{ .rt = rt, .a = a, .cfg = cfg, .kind = kind };
     }
@@ -90,7 +90,10 @@ pub const Backend = struct {
 pub fn available(rt: Runtime, a: u.A, name: []const u8) bool {
     var paths = std.mem.splitScalar(u8, rt.env("PATH") orelse "", ':');
     while (paths.next()) |p| {
+        if (p.len == 0) continue;
         const candidate = std.fs.path.resolve(a, &.{ p, name }) catch return false;
+        const stat = std.Io.Dir.cwd().statFile(rt.io, candidate, .{}) catch continue;
+        if (stat.kind != .file) continue;
         std.Io.Dir.cwd().access(rt.io, candidate, .{ .execute = true }) catch continue;
         return true;
     }

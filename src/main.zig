@@ -16,8 +16,10 @@ var stopping = std.atomic.Value(bool).init(false);
 // Set by a `restart` request: after a clean shutdown, main() re-executes.
 var restarting = std.atomic.Value(bool).init(false);
 var force_next = std.atomic.Value(bool).init(false);
+var worker_wake_fd = std.atomic.Value(std.posix.fd_t).init(-1);
 fn signal(sig: platform.SIG) callconv(.c) void {
     if (sig == platform.SIG.USR1) force_next.store(true, .release) else stopping.store(true, .release);
+    platform.wake(worker_wake_fd.load(.acquire));
 }
 const help = "zpaper " ++ version ++ " — wallpaper rotation with memory\n" ++
     \\Usage: zpaper [--config PATH] COMMAND [ARGS] [--output NAME[,NAME]]
@@ -178,18 +180,13 @@ fn client(rt: Runtime, a: u.A, stream: std.Io.net.Stream, req: Request) !bool {
     try emit(rt, response);
     return response.ok;
 }
-fn publishStatus(rt: Runtime, control: *control_mod.Control, cfg: config.Config, paths: ipc.Paths) void {
+fn publishStatusState(rt: Runtime, control: *control_mod.Control, cfg: config.Config, recorded: state.State) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const saved_diagnostic = u.diagnostic;
     defer u.diagnostic = saved_diagnostic;
     u.diagnostic = "";
-    const recorded = state.load(rt, a, paths.state) catch |err| {
-        const response = errorResponse(a, err);
-        control.publish(response, response);
-        return;
-    };
     var text = engine.Engine{ .rt = rt, .a = a, .cfg = cfg, .state = recorded, .daemon = true, .recorded_only = true };
     text.execute(.{ .action = .status }) catch |err| {
         const response = errorResponse(a, err);
@@ -204,6 +201,58 @@ fn publishStatus(rt: Runtime, control: *control_mod.Control, cfg: config.Config,
     };
     control.publish(.{ .ok = true, .message = text.message.items }, .{ .ok = true, .message = json.message.items });
 }
+fn publishStatus(rt: Runtime, control: *control_mod.Control, cfg: config.Config, paths: ipc.Paths) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved_diagnostic = u.diagnostic;
+    defer u.diagnostic = saved_diagnostic;
+    u.diagnostic = "";
+    const recorded = state.load(rt, a, paths.state) catch |err| {
+        const response = errorResponse(a, err);
+        control.publish(response, response);
+        return;
+    };
+    publishStatusState(rt, control, cfg, recorded);
+}
+fn nextWakeMs(
+    cfg: config.Config,
+    s: state.State,
+    now: i64,
+    active_interval: u64,
+    retry_at: i64,
+    schedule_retry_at: i64,
+    output_schedule_retry_at: i64,
+    assigned_retry_at: i64,
+    hotplug_at: i64,
+) i32 {
+    // Cap idle sleep at 5s so wall-clock jumps or suspend/resume reconcile promptly
+    // while keeping idle wakeups near zero (IPC requests and signals wake instantly).
+    var wait_s: i64 = 5;
+    if (cfg.hotplug) wait_s = @min(wait_s, @max(0, hotplug_at - now));
+    if (active_interval > 0) {
+        const due = @max(s.next_due, retry_at);
+        wait_s = @min(wait_s, @max(0, due - now));
+    }
+    if (schedule_retry_at > now) wait_s = @min(wait_s, schedule_retry_at - now);
+    if (output_schedule_retry_at > now) wait_s = @min(wait_s, output_schedule_retry_at - now);
+    if (assigned_retry_at > now) wait_s = @min(wait_s, assigned_retry_at - now);
+    for (s.collection_due) |entry| {
+        const assigned_cfg = cfg.effective(entry.name) catch continue;
+        if (assigned_cfg.interval == 0) continue;
+        const due = @max(entry.due, assigned_retry_at);
+        wait_s = @min(wait_s, @max(0, due - now));
+    }
+    for (s.holds) |h| if (h.until > now) {
+        wait_s = @min(wait_s, h.until - now);
+    };
+    if (cfg.schedule.len > 0 or cfg.schedules.len > 0) {
+        const to_next_minute = 60 - @mod(now, 60);
+        wait_s = @min(wait_s, to_next_minute);
+    }
+    if (wait_s <= 0) return 500;
+    return @intCast(@min(wait_s * 1000, 5000));
+}
 fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, required: bool) !void {
     var rt = base_rt;
     rt.cancelled = &stopping;
@@ -215,6 +264,13 @@ fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, 
     var server = try ipc.listen(rt, paths.socket);
     defer server.deinit(rt.io);
     defer std.Io.Dir.deleteFileAbsolute(rt.io, paths.socket) catch {};
+    const worker_wake = try platform.wakePipe();
+    defer {
+        worker_wake_fd.store(-1, .release);
+        platform.closeFd(worker_wake[0]);
+        platform.closeFd(worker_wake[1]);
+    }
+    worker_wake_fd.store(worker_wake[1], .release);
     platform.signals(signal);
     var control = control_mod.Control{
         .rt = base_rt,
@@ -223,6 +279,7 @@ fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, 
         .validate = validate,
         .stopping = &stopping,
         .restarting = &restarting,
+        .worker_wake_fd = worker_wake[1],
         .status_json = .{ .ok = true, .message = "{\"daemon\":true,\"version\":\"" ++ version ++ "\"}\n" },
     };
     try control.start();
@@ -269,11 +326,12 @@ fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, 
     var known_outputs: ?[]const []const u8 = null;
     var hotplug_at: i64 = 0;
     var assigned_retry_at: i64 = 0;
-    var last_tick = std.Io.Timestamp.now(rt.io, .awake);
+    var last_published: i64 = clock.now(rt);
+    var wake_timeout_ms: i32 = 0;
     control.busy.store(false, .release);
     while (!stopping.load(.acquire)) {
         var had_job = false;
-        if (control.take()) |job| {
+        while (control.take()) |job| {
             had_job = true;
             control.busy.store(true, .release);
             const request_a = job.allocator();
@@ -325,6 +383,7 @@ fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, 
                         retry_at = 0;
                         schedule_retry_at = 0;
                         output_schedule_retry_at = 0;
+                        assigned_retry_at = 0;
                         break :blk .{ .ok = true, .message = message };
                     },
                     .check => break :blk .{ .ok = true, .message = "active configuration is valid\n" },
@@ -332,20 +391,22 @@ fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, 
                 }
             };
             publishStatus(rt, &control, cfg, paths);
+            last_published = clock.now(rt);
             u.diagnostic = "";
             control.complete(job, response);
             control.busy.store(false, .release);
+            if (stopping.load(.acquire)) break;
         }
         if (stopping.load(.acquire)) break;
-        const tick_time = std.Io.Timestamp.now(rt.io, .awake);
-        if (!had_job and last_tick.durationTo(tick_time).toNanoseconds() < 500 * std.time.ns_per_ms) {
-            try rt.sleep(20);
-            continue;
+        if (!had_job and wake_timeout_ms > 0 and !force_next.load(.acquire)) {
+            var fds = [_]platform.pollfd{.{ .fd = worker_wake[0], .events = platform.POLL.IN, .revents = 0 }};
+            _ = platform.poll(&fds, wake_timeout_ms) catch {};
+            if (fds[0].revents & platform.POLL.IN != 0) platform.drain(worker_wake[0]);
+            if (stopping.load(.acquire)) break;
+            if (control.hasQueued()) continue;
         }
-        last_tick = tick_time;
         control.busy.store(true, .release);
         defer control.busy.store(false, .release);
-        defer publishStatus(rt, &control, cfg, paths);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer {
             u.diagnostic = "";
@@ -355,6 +416,7 @@ fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, 
         u.diagnostic = "";
         const s = state.load(rt, tick_a, paths.state) catch |err| {
             std.log.err("state: {s}", .{@errorName(err)});
+            wake_timeout_ms = 1000;
             continue;
         };
         const forced = force_next.swap(false, .acq_rel);
@@ -394,25 +456,42 @@ fn daemonLoop(base_rt: Runtime, a: u.A, paths: ipc.Paths, cfg_path: []const u8, 
                 hotplug_at = now + 15;
             }
         }
-        const active = cfg.effective(cfg.selectedName(e.state.collection)) catch continue;
-        if (now >= assigned_retry_at) {
-            const stalled = e.rotateDue() catch |err| blk: {
-                std.log.err("rotation: {s}", .{if (u.diagnostic.len > 0) u.diagnostic else @errorName(err)});
-                break :blk true;
-            };
-            if (stalled) assigned_retry_at = now + 5;
-        }
-        if (forced or (!scheduled and active.interval > 0 and now >= e.state.next_due and now >= retry_at)) {
-            (if (forced) e.rotate(false, null) else e.rotateActive(true)) catch |err| {
-                std.log.err("rotation: {s}", .{if (u.diagnostic.len > 0) u.diagnostic else @errorName(err)});
-            };
-            if (forced) try e.rememberManualChoice(.next);
-            retry_at = now + (if (e.dirty) @as(i64, 1) else 5);
+        const active_opt = cfg.effective(cfg.selectedName(e.state.collection)) catch null;
+        if (active_opt) |active| {
+            if (now >= assigned_retry_at) {
+                const stalled = e.rotateDue() catch |err| blk: {
+                    std.log.err("rotation: {s}", .{if (u.diagnostic.len > 0) u.diagnostic else @errorName(err)});
+                    break :blk true;
+                };
+                if (stalled) assigned_retry_at = now + 5;
+            }
+            if (forced or (!scheduled and active.interval > 0 and now >= e.state.next_due and now >= retry_at)) {
+                (if (forced) e.rotate(false, null) else e.rotateActive(true)) catch |err| {
+                    std.log.err("rotation: {s}", .{if (u.diagnostic.len > 0) u.diagnostic else @errorName(err)});
+                };
+                if (forced) try e.rememberManualChoice(.next);
+                retry_at = now + (if (e.dirty) @as(i64, 1) else 5);
+            }
         }
         if (e.message.items.len > 0) try std.Io.File.stderr().writeStreamingAll(rt.io, e.message.items);
         if (e.dirty) state.save(rt, tick_a, paths.state, e.state) catch |err| {
             std.log.err("state save: {s}", .{@errorName(err)});
         };
+        if (e.dirty or now - last_published >= 5) {
+            publishStatusState(rt, &control, cfg, e.state);
+            last_published = now;
+        }
+        wake_timeout_ms = nextWakeMs(
+            cfg,
+            e.state,
+            clock.now(rt),
+            if (active_opt) |a_cfg| a_cfg.interval else 0,
+            retry_at,
+            schedule_retry_at,
+            output_schedule_retry_at,
+            assigned_retry_at,
+            hotplug_at,
+        );
     }
 }
 fn run(rt: Runtime, a: u.A, argv: []const []const u8) !bool {
@@ -554,4 +633,5 @@ test {
     _ = @import("engine.zig");
     _ = @import("policy.zig");
     _ = @import("explain.zig");
+    _ = @import("picker.zig");
 }

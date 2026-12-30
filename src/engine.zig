@@ -686,14 +686,20 @@ pub const Engine = struct {
             try names.append(self.a, entry.output);
             const appeared = if (previous) |p| !u.contains(p, entry.output) else false;
             if (!appeared and entry.image.len > 0) continue;
+            const before_pick = self.state;
             const known = self.lastImage(entry.output);
             const image = known orelse self.pickFrom(self.collectionFor(entry.output)) catch |err| {
+                self.state = before_pick;
                 try self.print("new output {s}: {s}\n", .{ entry.output, if (u.diagnostic.len > 0) u.diagnostic else @errorName(err) });
                 u.diagnostic = "";
                 continue;
             };
-            if (u.eql(entry.image, image)) continue;
+            if (u.eql(entry.image, image)) {
+                self.state = before_pick;
+                continue;
+            }
             b.apply(image, entry.output) catch |err| {
+                self.state = before_pick;
                 try self.print("restore {s} failed: {s}\n", .{ entry.output, if (u.diagnostic.len > 0) u.diagnostic else @errorName(err) });
                 u.diagnostic = "";
                 continue;
@@ -740,13 +746,14 @@ pub const Engine = struct {
         const lines = try parseMonitors(self.a, text);
         const old = previous orelse return lines;
         var same_layout = old.len == lines.len;
-        if (same_layout) for (lines) |m| if (!u.contains(old, m)) {
+        if (same_layout) for (lines, old) |cur, prev| if (!u.eql(cur, prev)) {
             same_layout = false;
             break;
         };
         if (same_layout) return lines;
         try self.setMonitors(lines);
         const names = self.x11_monitors orelse return lines;
+        const before_state = self.state;
         var shared: ?[]const u8 = null;
         for (self.state.current) |entry| if (u.eql(entry.output, "*") and entry.image.len > 0 and u.exists(self.rt, entry.image)) {
             shared = entry.image;
@@ -757,7 +764,9 @@ pub const Engine = struct {
         for (names, images) |name, *image| {
             image.* = self.lastImage(name) orelse shared orelse "";
             if (image.len > 0) continue;
+            const before_pick = self.state;
             image.* = self.pickFrom(self.collectionFor(name)) catch |err| {
+                self.state = before_pick;
                 try self.print("new output {s}: {s}\n", .{ name, if (u.diagnostic.len > 0) u.diagnostic else @errorName(err) });
                 u.diagnostic = "";
                 continue;
@@ -773,11 +782,15 @@ pub const Engine = struct {
         // A monitor whose pick failed shows another monitor's image.
         const fallback = for (images) |image| {
             if (image.len > 0) break image;
-        } else return lines;
+        } else {
+            self.state = before_state;
+            return lines;
+        };
         for (images) |*image| if (image.len == 0) {
             image.* = fallback;
         };
         self.be().applyMonitors(images) catch |err| {
+            self.state = before_state;
             try self.print("restore failed: {s}\n", .{if (u.diagnostic.len > 0) u.diagnostic else @errorName(err)});
             u.diagnostic = "";
             return lines;
@@ -988,13 +1001,28 @@ pub const Engine = struct {
             },
             .@"resume" => {
                 var holds: std.ArrayList(state_mod.Hold) = .empty;
-                if (req.output != null) {
-                    for (self.state.holds) |h| if (!outputSelected(h.output, req.output)) {
+                if (req.output) |filter| {
+                    var resumed: std.ArrayList([]const u8) = .empty;
+                    var parts = std.mem.splitScalar(u8, filter, ',');
+                    while (parts.next()) |name| {
+                        if (name.len == 0 or u.contains(resumed.items, name)) return error.InvalidOutput;
+                        try resumed.append(self.a, name);
+                    }
+                    for (self.state.holds) |h| if (!u.contains(resumed.items, h.output)) {
                         try holds.append(self.a, h);
                     };
+                    self.state.holds = try holds.toOwnedSlice(self.a);
+                    try self.resetTimers(resumed.items);
+                } else {
+                    self.state.holds = try holds.toOwnedSlice(self.a);
+                    try self.resetTimer();
+                    if (self.assignments()) {
+                        for (self.cfg.outputs) |rule| if (self.assignedCollection(rule.output)) |name| {
+                            try self.resetCollectionTimer(name);
+                        };
+                    }
                 }
-                self.state.holds = try holds.toOwnedSlice(self.a);
-                try self.resetTimer();
+                self.dirty = true;
                 try self.print("rotation resumed for {s}\n", .{req.output orelse "all outputs"});
                 if (req.output != null and self.state.held("*", self.now())) try self.print("global hold is still active; use 'zpaper resume' to release it\n", .{});
             },

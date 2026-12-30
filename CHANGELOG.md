@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.11.1 — 2026-12-30
+
+### Fixed
+- `zpaper restart` no longer reports completion prematurely if the old daemon is
+  still finishing a slow render; the control frontend now refuses `status` once
+  shutdown starts so the client waits for the re-executed daemon.
+- `stop` and `restart` drain queued IPC requests with `"daemon is stopping"`
+  instead of dropping their connections abruptly, and socket dispatch errors
+  preserve diagnostics and trailing newlines.
+- Hotplug reconciliation on Wayland and X11 rolls back in-memory state mutations
+  when backend application fails, and X11 hotplug detects monitor order changes.
+- `zpaper resume --output NAME` validates output filters and restarts the
+  resumed output's assigned collection timer instead of the global active timer;
+  global `zpaper resume` also restarts assigned collection timers.
+- Recursive image collection now follows symlinked subdirectories (with a
+  cycle depth guard), resolves `.unknown` directory entries, and skips
+  unreadable subdirectories without aborting the collection.
+- Empty `WAYLAND_DISPLAY`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+  `XDG_RUNTIME_DIR`, and `HOME` variables are treated as unset, and executable
+  detection ignores directories matching the binary name in `PATH`.
+
+### Changed
+- Replaced 20 ms polling loops in the daemon worker and socket frontend with
+  event-driven wakeup pipes and deadline-based sleeps, and avoided redundant
+  `state.json` reloads when publishing status snapshots.
+
 ## 0.11.0 — 2026-11-12
 
 ### Added

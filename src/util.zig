@@ -23,7 +23,7 @@ pub fn append(comptime T: type, a: A, xs: []const T, x: T) ![]const T {
 }
 pub fn absolute(rt: Runtime, a: A, path: []const u8) ![]const u8 {
     if (eql(path, "~") or std.mem.startsWith(u8, path, "~/")) {
-        const home = rt.env("HOME") orelse return error.NoHomeDir;
+        const home = rt.nonEmptyEnv("HOME") orelse return error.NoHomeDir;
         return std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(rt.io, a), home, if (path.len > 2) path[2..] else "." });
     }
     return std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(rt.io, a), path });

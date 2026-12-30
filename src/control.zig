@@ -28,6 +28,8 @@ pub const Control = struct {
     validate: *const fn (engine.Request) anyerror!void,
     stopping: *std.atomic.Value(bool),
     restarting: *std.atomic.Value(bool),
+    worker_wake_fd: std.posix.fd_t = -1,
+    control_wake: [2]std.posix.fd_t = .{ -1, -1 },
     finishing: std.atomic.Value(bool) = .init(false),
     busy: std.atomic.Value(bool) = .init(true),
     starting: std.atomic.Value(bool) = .init(true),
@@ -42,12 +44,22 @@ pub const Control = struct {
     thread: ?std.Thread = null,
 
     pub fn start(self: *Control) !void {
+        self.control_wake = try platform.wakePipe();
+        errdefer {
+            platform.closeFd(self.control_wake[0]);
+            platform.closeFd(self.control_wake[1]);
+            self.control_wake = .{ -1, -1 };
+        }
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
     }
     // Called by the worker only after it has stopped touching jobs.
     pub fn deinit(self: *Control) void {
         self.finishing.store(true, .release);
+        platform.wake(self.control_wake[1]);
         if (self.thread) |thread| thread.join();
+        platform.closeFd(self.control_wake[0]);
+        platform.closeFd(self.control_wake[1]);
+        self.control_wake = .{ -1, -1 };
         for (self.clients.items) |job| self.destroy(job);
         self.clients.deinit(std.heap.page_allocator);
         self.snapshot_arena.deinit();
@@ -56,6 +68,11 @@ pub const Control = struct {
         job.stream.close(self.rt.io);
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
+    }
+    pub fn hasQueued(self: *Control) bool {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return self.queued > 0 and !self.stopping.load(.acquire);
     }
     pub fn take(self: *Control) ?*Job {
         self.mutex.lockUncancelable(self.rt.io);
@@ -72,11 +89,13 @@ pub const Control = struct {
             job.output = "{\"ok\":false,\"message\":\"OutOfMemory\\n\"}\n";
             job.since = std.Io.Timestamp.now(self.rt.io, .awake);
             job.phase.store(.writing, .release);
+            platform.wake(self.control_wake[1]);
             return;
         };
         job.output = std.fmt.allocPrint(job.allocator(), "{s}\n", .{bytes}) catch "{\"ok\":false,\"message\":\"OutOfMemory\\n\"}\n";
         job.since = std.Io.Timestamp.now(self.rt.io, .awake);
         job.phase.store(.writing, .release);
+        platform.wake(self.control_wake[1]);
     }
     pub fn publish(self: *Control, text: Response, json: Response) void {
         self.mutex.lockUncancelable(self.rt.io);
@@ -86,6 +105,21 @@ pub const Control = struct {
         self.status_text = .{ .ok = text.ok, .message = a.dupe(u8, text.message) catch "OutOfMemory\n" };
         self.status_json = .{ .ok = json.ok, .message = a.dupe(u8, json.message) catch "{}\n" };
         self.snapshot_time = @import("clock.zig").now(self.rt);
+    }
+    fn drainQueueStopping(self: *Control) void {
+        var drained: [16]*Job = undefined;
+        var count: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            count = self.queued;
+            @memcpy(drained[0..count], self.queue[0..count]);
+            self.queued = 0;
+        }
+        for (drained[0..count]) |queued_job| {
+            self.complete(queued_job, .{ .ok = false, .message = "daemon is stopping\n" });
+            self.service(queued_job);
+        }
     }
     fn status(self: *Control, job: *Job) !Response {
         self.mutex.lockUncancelable(self.rt.io);
@@ -102,8 +136,6 @@ pub const Control = struct {
         return .{ .ok = snapshot.ok, .message = message };
     }
     fn dispatch(self: *Control, job: *Job, bytes: []const u8) !void {
-        u.diagnostic = "";
-        defer u.diagnostic = "";
         const a = job.allocator();
         job.request = try std.json.parseFromSliceLeaky(engine.Request, a, bytes, .{ .allocate = .alloc_always });
         try self.validate(job.request);
@@ -112,28 +144,43 @@ pub const Control = struct {
             return;
         };
         switch (job.request.action) {
-            .status => self.complete(job, try self.status(job)),
+            .status => {
+                // Once stopping/restarting, refuse status so `restart`'s
+                // waitForDaemon never mistakes the old daemon for the new one.
+                if (self.stopping.load(.acquire)) {
+                    self.complete(job, .{ .ok = false, .message = "daemon is stopping\n" });
+                } else {
+                    self.complete(job, try self.status(job));
+                }
+            },
             .daemon => self.complete(job, .{ .ok = false, .message = "daemon already running\n" }),
             .stop, .restart => {
                 // The small acknowledgement fits a fresh socket's send buffer.
                 // Send it before releasing the worker to finish shutdown.
-                try ipc.send(self.rt, a, job.stream.socket.handle, Response{ .ok = true, .message = if (job.request.action == .restart) "daemon restarting\n" else "daemon stopping\n" });
+                ipc.send(self.rt, a, job.stream.socket.handle, Response{ .ok = true, .message = if (job.request.action == .restart) "daemon restarting\n" else "daemon stopping\n" }) catch {};
                 if (job.request.action == .restart) self.restarting.store(true, .release);
                 self.stopping.store(true, .release);
                 job.phase.store(.closed, .release);
+                self.drainQueueStopping();
+                platform.wake(self.worker_wake_fd);
             },
             else => {
-                self.mutex.lockUncancelable(self.rt.io);
-                defer self.mutex.unlock(self.rt.io);
-                if (self.stopping.load(.acquire)) {
-                    self.complete(job, .{ .ok = false, .message = "daemon is stopping\n" });
-                } else if (self.queued == self.queue.len) {
-                    self.complete(job, .{ .ok = false, .message = "daemon request queue is full; try again later\n" });
-                } else {
-                    self.queue[self.queued] = job;
-                    self.queued += 1;
-                    job.phase.store(.queued, .release);
+                var enqueued = false;
+                {
+                    self.mutex.lockUncancelable(self.rt.io);
+                    defer self.mutex.unlock(self.rt.io);
+                    if (self.stopping.load(.acquire)) {
+                        self.complete(job, .{ .ok = false, .message = "daemon is stopping\n" });
+                    } else if (self.queued == self.queue.len) {
+                        self.complete(job, .{ .ok = false, .message = "daemon request queue is full; try again later\n" });
+                    } else {
+                        self.queue[self.queued] = job;
+                        self.queued += 1;
+                        job.phase.store(.queued, .release);
+                        enqueued = true;
+                    }
                 }
+                if (enqueued) platform.wake(self.worker_wake_fd);
             },
         }
     }
@@ -167,14 +214,39 @@ pub const Control = struct {
             return;
         };
         if (std.mem.indexOfScalar(u8, job.input.items, '\n')) |end| {
-            self.dispatch(job, job.input.items[0..end]) catch |err| self.complete(job, .{ .ok = false, .message = @errorName(err) });
+            u.diagnostic = "";
+            defer u.diagnostic = "";
+            self.dispatch(job, job.input.items[0..end]) catch |err| {
+                const msg = std.fmt.allocPrint(job.allocator(), "{s}\n", .{if (u.diagnostic.len > 0) u.diagnostic else @errorName(err)}) catch "OutOfMemory\n";
+                self.complete(job, .{ .ok = false, .message = msg });
+            };
         }
     }
     fn serve(self: *Control) void {
         while (!self.finishing.load(.acquire)) {
-            var poll = [_]platform.pollfd{.{ .fd = self.server.socket.handle, .events = platform.POLL.IN, .revents = 0 }};
-            _ = platform.poll(&poll, 20) catch continue;
-            if (poll[0].revents & platform.POLL.IN != 0) {
+            var poll_fds: [2 + 64]platform.pollfd = undefined;
+            poll_fds[0] = .{ .fd = self.server.socket.handle, .events = platform.POLL.IN, .revents = 0 };
+            poll_fds[1] = .{ .fd = self.control_wake[0], .events = platform.POLL.IN, .revents = 0 };
+            var nfds: usize = 2;
+            var has_active = false;
+            for (self.clients.items) |job| {
+                const phase = job.phase.load(.acquire);
+                if (phase == .reading) {
+                    poll_fds[nfds] = .{ .fd = job.stream.socket.handle, .events = platform.POLL.IN, .revents = 0 };
+                    nfds += 1;
+                    has_active = true;
+                } else if (phase == .writing) {
+                    poll_fds[nfds] = .{ .fd = job.stream.socket.handle, .events = platform.POLL.OUT, .revents = 0 };
+                    nfds += 1;
+                    has_active = true;
+                }
+            }
+            // Sleep indefinitely when idle (zero periodic wakeups); use a short
+            // timeout only while active clients could hit the 5s idle deadline.
+            const timeout_ms: i32 = if (has_active) 200 else -1;
+            _ = platform.poll(poll_fds[0..nfds], timeout_ms) catch continue;
+            if (poll_fds[1].revents & platform.POLL.IN != 0) platform.drain(self.control_wake[0]);
+            if (poll_fds[0].revents & platform.POLL.IN != 0) {
                 if (self.server.accept(self.rt.io)) |stream| {
                     if (self.clients.items.len >= 64) {
                         stream.close(self.rt.io);
